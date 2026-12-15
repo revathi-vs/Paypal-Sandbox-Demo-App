@@ -1,0 +1,6 @@
+{
+  "name": "Payroll Payment Demo UI",
+  "description": "A frontend-only ERP visual prototype for exploring payroll review workflows and payment history using fictional local data. No real payments are processed.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
