@@ -1,5 +1,8 @@
+import asyncio
 import base64
+import json
 import os
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -7,8 +10,9 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -23,8 +27,39 @@ PAYPAL_BASE_URL = os.getenv(
     "https://api-m.sandbox.paypal.com",
 ).rstrip("/")
 PAYPAL_SANDBOX_RECIPIENT_EMAIL = os.getenv("PAYPAL_SANDBOX_RECIPIENT_EMAIL")
+PAYPAL_WEBHOOK_ID = os.getenv("PAYPAL_WEBHOOK_ID")
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+KAFKA_WEBHOOK_TOPIC = os.getenv("KAFKA_WEBHOOK_TOPIC", "paypal.webhook.events")
 
-app = FastAPI(title="Company Payments Sandbox POC")
+kafka_producer: AIOKafkaProducer | None = None
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global kafka_producer
+    producer = AIOKafkaProducer(
+        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+        request_timeout_ms=3000,
+    )
+    try:
+        await asyncio.wait_for(producer.start(), timeout=3.0)
+        kafka_producer = producer
+    except Exception:
+        # Keep non-webhook endpoints running even if local Kafka is stopped.
+        try:
+            await asyncio.wait_for(producer.stop(), timeout=1.0)
+        except Exception:
+            pass
+        kafka_producer = None
+    try:
+        yield
+    finally:
+        if kafka_producer is not None:
+            await kafka_producer.stop()
+            kafka_producer = None
+
+
+app = FastAPI(title="Company Payments Sandbox POC", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -174,6 +209,8 @@ async def health():
         "mode": "sandbox",
         "credentials_configured": bool(CLIENT_ID and CLIENT_SECRET),
         "payout_recipient_configured": bool(PAYPAL_SANDBOX_RECIPIENT_EMAIL),
+        "webhook_configured": bool(PAYPAL_WEBHOOK_ID),
+        "kafka_connected": kafka_producer is not None,
     }
 
 
@@ -408,3 +445,170 @@ async def capture_order(order_id: str):
             else "Capture is not complete."
         ),
     }
+
+
+async def _verify_paypal_webhook_signature(
+    request: Request, event_body: dict
+) -> bool:
+    required_headers = {
+        "auth_algo": request.headers.get("PAYPAL-AUTH-ALGO"),
+        "cert_url": request.headers.get("PAYPAL-CERT-URL"),
+        "transmission_id": request.headers.get("PAYPAL-TRANSMISSION-ID"),
+        "transmission_sig": request.headers.get("PAYPAL-TRANSMISSION-SIG"),
+        "transmission_time": request.headers.get("PAYPAL-TRANSMISSION-TIME"),
+    }
+    if any(not value for value in required_headers.values()):
+        return False
+
+    token = await get_access_token()
+    verify_payload = {
+        **required_headers,
+        "webhook_id": PAYPAL_WEBHOOK_ID,
+        "webhook_event": event_body,
+    }
+
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.post(
+            f"{PAYPAL_BASE_URL}/v1/notifications/verify-webhook-signature",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            json=verify_payload,
+        )
+
+    if response.is_error:
+        raise HTTPException(
+            status_code=502,
+            detail="PayPal Sandbox could not verify the webhook signature.",
+        )
+
+    return response.json().get("verification_status") == "SUCCESS"
+
+
+@app.post("/")
+@app.post("/api/webhooks/paypal")
+async def receive_paypal_webhook(request: Request):
+    if not PAYPAL_WEBHOOK_ID:
+        raise HTTPException(
+            status_code=500,
+            detail="PAYPAL_WEBHOOK_ID is not configured in the backend .env file.",
+        )
+
+    try:
+        event_body = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+
+    if not isinstance(event_body, dict):
+        raise HTTPException(status_code=400, detail="Webhook body must be a JSON object.")
+
+    is_valid = await _verify_paypal_webhook_signature(request, event_body)
+    if not is_valid:
+        raise HTTPException(
+            status_code=401,
+            detail="PayPal webhook signature verification failed.",
+        )
+
+    if kafka_producer is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Kafka producer is not connected. Ensure the local Kafka broker is running on localhost:9092.",
+        )
+
+    event_id = event_body.get("id")
+    event_type = event_body.get("event_type")
+    key_bytes = str(event_id).encode("utf-8") if event_id else None
+    value_bytes = json.dumps(event_body).encode("utf-8")
+
+    record = await kafka_producer.send_and_wait(
+        KAFKA_WEBHOOK_TOPIC, value=value_bytes, key=key_bytes
+    )
+    print(
+        f"[KAFKA PUBLISHED] topic={KAFKA_WEBHOOK_TOPIC} event_type={event_type} event_id={event_id} partition={record.partition} offset={record.offset}"
+    )
+
+    return {
+        "status": "published",
+        "topic": KAFKA_WEBHOOK_TOPIC,
+        "event_id": event_id,
+        "event_type": event_type,
+        "partition": record.partition,
+        "offset": record.offset,
+    }
+
+
+@app.get("/api/webhooks/kafka-events")
+async def list_kafka_webhook_events(limit: int = 20):
+    safe_limit = max(1, min(limit, 50))
+    consumer = AIOKafkaConsumer(
+        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+        group_id=None,
+        enable_auto_commit=False,
+    )
+
+    try:
+        await asyncio.wait_for(consumer.start(), timeout=3.0)
+    except Exception as exc:
+        try:
+            await asyncio.wait_for(consumer.stop(), timeout=1.0)
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=503,
+            detail="Kafka broker is not reachable on localhost:9092.",
+        ) from exc
+
+    try:
+        partitions = consumer.partitions_for_topic(KAFKA_WEBHOOK_TOPIC)
+        if not partitions:
+            return {"topic": KAFKA_WEBHOOK_TOPIC, "events": []}
+
+        tps = [TopicPartition(KAFKA_WEBHOOK_TOPIC, p) for p in sorted(partitions)]
+        consumer.assign(tps)
+
+        beginning_offsets = await consumer.beginning_offsets(tps)
+        end_offsets = await consumer.end_offsets(tps)
+
+        has_messages = False
+        for tp in tps:
+            start = max(beginning_offsets[tp], end_offsets[tp] - safe_limit)
+            consumer.seek(tp, start)
+            if end_offsets[tp] > start:
+                has_messages = True
+
+        if not has_messages:
+            return {"topic": KAFKA_WEBHOOK_TOPIC, "events": []}
+
+        records_by_tp = await consumer.getmany(timeout_ms=1000, max_records=safe_limit)
+        events: list[dict] = []
+        for records in records_by_tp.values():
+            for record in records:
+                try:
+                    payload = json.loads(record.value.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    payload = {"raw": record.value.decode("utf-8", errors="replace")}
+
+                resource = payload.get("resource") if isinstance(payload, dict) else None
+                events.append(
+                    {
+                        "partition": record.partition,
+                        "offset": record.offset,
+                        "timestamp": record.timestamp,
+                        "eventId": payload.get("id") if isinstance(payload, dict) else None,
+                        "eventType": payload.get("event_type") if isinstance(payload, dict) else None,
+                        "createTime": payload.get("create_time") if isinstance(payload, dict) else None,
+                        "summary": payload.get("summary") if isinstance(payload, dict) else None,
+                        "resourceId": resource.get("id") if isinstance(resource, dict) else None,
+                        "resourceStatus": resource.get("status") if isinstance(resource, dict) else None,
+                        "payload": payload,
+                    }
+                )
+
+        events.sort(key=lambda item: (item["timestamp"], item["offset"]), reverse=True)
+        return {"topic": KAFKA_WEBHOOK_TOPIC, "events": events[:safe_limit]}
+    finally:
+        try:
+            await consumer.stop()
+        except BaseException:
+            pass

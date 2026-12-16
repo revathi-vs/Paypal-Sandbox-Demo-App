@@ -62,6 +62,8 @@ export default function App() {
             mode: data.mode,
             credentialsConfigured: Boolean(data.credentials_configured),
             payoutRecipientConfigured: Boolean(data.payout_recipient_configured),
+            webhookConfigured: Boolean(data.webhook_configured),
+            kafkaConnected: Boolean(data.kafka_connected),
           });
         }
       })

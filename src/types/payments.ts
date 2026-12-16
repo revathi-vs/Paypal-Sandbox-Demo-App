@@ -14,6 +14,21 @@ export interface SandboxHealth {
   mode?: string;
   credentialsConfigured?: boolean;
   payoutRecipientConfigured?: boolean;
+  webhookConfigured?: boolean;
+  kafkaConnected?: boolean;
+}
+
+export interface KafkaWebhookEvent {
+  partition: number;
+  offset: number;
+  timestamp: number;
+  eventId?: string | null;
+  eventType?: string | null;
+  createTime?: string | null;
+  summary?: string | null;
+  resourceId?: string | null;
+  resourceStatus?: string | null;
+  payload: Record<string, unknown>;
 }
 
 export interface PayoutExecutionResult {

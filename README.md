@@ -2,10 +2,10 @@
 
 > **SANDBOX DEMO — NO REAL PAYMENTS ARE MADE**
 >
-> **PayPal Sandbox Demo App** is a full-stack proof-of-concept built with React, TypeScript, Vite, Tailwind CSS, and FastAPI that demonstrates two distinct **PayPal Sandbox** payment flows from a single **Payment Requests** interface.
+> **PayPal Sandbox Demo App** is a full-stack proof-of-concept built with React, TypeScript, Vite, Tailwind CSS, and FastAPI that demonstrates two distinct **PayPal Sandbox** payment flows from a single **Payment Requests** interface, plus **PayPal Webhook → Apache Kafka** event streaming.
 > All company profiles, employee names, software subscriptions, and training records are fictional, and all Sandbox transaction amounts are fixed at **$10.00 USD** on the backend.
 
-## Payment Flows
+## Payment & Webhook Flows
 
 1. **Payroll → PayPal Payouts**
    - Sends a fixed `$10.00 USD` payout directly from the company's Sandbox Business account to a configured Sandbox Personal recipient (`PAYPAL_SANDBOX_RECIPIENT_EMAIL`).
@@ -16,6 +16,11 @@
    - Creates a fixed `$10.00 USD` order on the backend (`POST /api/payments/paypal/orders`).
    - Redirects the Sandbox buyer to PayPal Checkout for approval.
    - Captures the order through the backend (`POST /api/payments/paypal/orders/{order_id}/capture`) after approval and confirms success only when PayPal returns `COMPLETED`, while handling buyer cancellation and failures distinctly.
+
+3. **PayPal Webhooks → Apache Kafka**
+   - Receives PayPal Sandbox webhook events at `POST /api/webhooks/paypal` (and `POST /`).
+   - Verifies PayPal's webhook signature via `/v1/notifications/verify-webhook-signature` using `PAYPAL_WEBHOOK_ID`.
+   - Publishes verified event JSON payloads to the Apache Kafka topic `paypal.webhook.events` using `aiokafka`.
 
 ## Pages
 
@@ -28,8 +33,8 @@
 
 ```text
 backend/
-├── main.py                    # FastAPI backend (Payouts, Checkout Orders & Capture, fixed $10.00 USD)
-└── .env.example               # Template for PayPal Sandbox credentials & recipient email
+├── main.py                    # FastAPI backend (Payouts, Checkout Orders & Capture, Webhooks -> Kafka)
+└── .env.example               # Template for PayPal Sandbox credentials, Webhook ID, and Kafka settings
 src/
 ├── components/
 │   ├── DemoBanner.tsx         # Persistent "SANDBOX DEMO — No real payments are made." banner
@@ -55,7 +60,9 @@ src/
 ### Prerequisites
 
 - Node.js 18+ and npm
-- Python 3.11+ (with FastAPI, Uvicorn, httpx, and python-dotenv in `backend/.venv`)
+- Python 3.11+ (with `fastapi`, `uvicorn`, `httpx`, `python-dotenv`, and `aiokafka` in `backend/.venv`)
+- Docker Desktop (for local Apache Kafka)
+- `cloudflared` (or `ngrok`) to expose port `8010` to PayPal Sandbox webhooks
 - A PayPal Developer Sandbox account & Merchant REST app (with **Payouts** enabled)
 
 ### 1. Configure Backend Environment
@@ -67,22 +74,63 @@ PAYPAL_CLIENT_ID=your_paypal_sandbox_client_id
 PAYPAL_CLIENT_SECRET=your_paypal_sandbox_client_secret
 PAYPAL_BASE_URL=https://api-m.sandbox.paypal.com
 PAYPAL_SANDBOX_RECIPIENT_EMAIL=sb-recipient@personal.example.com
+PAYPAL_WEBHOOK_ID=your_paypal_sandbox_webhook_id
+KAFKA_BOOTSTRAP_SERVERS=localhost:9092
+KAFKA_WEBHOOK_TOPIC=paypal.webhook.events
 ```
 
-### 2. Start the FastAPI Backend (Port `8010`)
+### 2. Start Local Apache Kafka (Docker)
+
+```powershell
+docker run -d --name paypal-kafka -p 9092:9092 `
+  -e KAFKA_NODE_ID=1 `
+  -e KAFKA_PROCESS_ROLES=broker,controller `
+  -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 `
+  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 `
+  -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER `
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT `
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 `
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 `
+  -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 `
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 `
+  -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 `
+  apache/kafka-native:3.9.0
+```
+
+### 3. Start the FastAPI Backend (Port `8010`)
 
 ```powershell
 cd backend
 .\.venv\Scripts\uvicorn.exe main:app --reload --host 127.0.0.1 --port 8010
 ```
 
-### 3. Start the Frontend (Port `3000`)
+### 4. Expose Backend with Cloudflare Tunnel & Configure PayPal Webhook
 
-In a second terminal from the project root:
+```powershell
+cloudflared tunnel --url http://127.0.0.1:8010
+```
+
+In PayPal Developer Dashboard → **Apps & Credentials → Sandbox → Your App → Webhooks**, add `https://<your-tunnel-url>/api/webhooks/paypal`, copy the **Webhook ID** into `PAYPAL_WEBHOOK_ID` in `backend/.env`, and restart `uvicorn`.
+
+### 5. Start the Frontend (Port `3000`) & Kafka Terminal Listener
+
+In separate terminals from the project root:
 
 ```powershell
 npm install
 npm run dev
+```
+
+```powershell
+.\backend\.venv\Scripts\python.exe -c "import asyncio; from aiokafka import AIOKafkaConsumer
+async def listen():
+    c = AIOKafkaConsumer('paypal.webhook.events', bootstrap_servers='localhost:9092', auto_offset_reset='latest')
+    await c.start()
+    print('Listening for PayPal webhook events on Kafka...')
+    try:
+        async for m in c: print('\n[KAFKA EVENT]', m.value.decode())
+    finally: await c.stop()
+asyncio.run(listen())"
 ```
 
 Open `http://localhost:3000` (Vite proxies `/api` requests to `http://127.0.0.1:8010`).
@@ -95,5 +143,6 @@ npm run build
 
 ## Safety Notice
 
-- No PayPal SDK, secret keys, credentials, or backend endpoints exist in this codebase.
-- All payment results are strictly simulated client-side UI previews.
+- Uses **PayPal Sandbox only** (`https://api-m.sandbox.paypal.com`); no production payments are processed.
+- Fixed `$10.00 USD` amounts are enforced by the backend; client-submitted amounts are never trusted.
+- Never commit `backend/.env` or real credentials to version control.

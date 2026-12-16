@@ -33,6 +33,7 @@ export function DemoAccountPage({
   const statusLabel = sandboxHealth.connected
     ? 'PayPal Sandbox backend connected'
     : 'Sandbox backend offline (start port 8010)';
+
   return (
     <div className="animate-panel-enter space-y-[34px]">
       <header>
